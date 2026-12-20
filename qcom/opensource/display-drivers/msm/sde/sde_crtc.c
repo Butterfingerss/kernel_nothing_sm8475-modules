@@ -7352,7 +7352,6 @@ sde_crtc_fod_atomic_check(struct sde_crtc_state *cstate,
 	bool force_fod_ui;
 	int plane_idx;
 	int fod_plane_idx = -1;
-	bool fod_in_target = false;
 
 	display = get_main_display();
 	if (!display || !display->panel) {
@@ -7363,8 +7362,6 @@ sde_crtc_fod_atomic_check(struct sde_crtc_state *cstate,
 	force_fod_ui = dsi_panel_get_force_fod_ui(display->panel);
 
 	for (plane_idx = 0; plane_idx < cnt; plane_idx++) {
-		if (sde_plane_has_fod_in_target(pstates[plane_idx].drm_pstate))
-			fod_in_target = true;
 		if (sde_plane_is_fod_layer(pstates[plane_idx].drm_pstate)) {
 			fod_plane_idx = plane_idx;
 			break;
@@ -7402,7 +7399,7 @@ sde_crtc_fod_atomic_check(struct sde_crtc_state *cstate,
 	 * light touch never gets one) keep the whole screen dimmed.
 	 */
 	cstate->fod_dim_extra = 0;
-	if (fod_dim_layer && fod_plane_idx < 0 && fod_in_target &&
+	if (fod_dim_layer && fod_plane_idx < 0 &&
 	    !_sde_crtc_fod_dim_around_sensor(kms, cstate, fod_dim_layer))
 		fod_dim_layer->color_fill.color_3 = 0;
 
