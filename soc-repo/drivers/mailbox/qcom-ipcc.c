@@ -399,6 +399,7 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
 		goto err_req_irq;
 	}
 
+	enable_irq_wake(ipcc->irq);
 	platform_set_drvdata(pdev, ipcc);
 
 	return 0;
