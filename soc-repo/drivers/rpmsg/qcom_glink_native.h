@@ -70,6 +70,9 @@ int qcom_glink_rx_done(struct rpmsg_endpoint *ept, void *data);
 
 void qcom_glink_native_set_rx_wakeup(struct qcom_glink *glink, bool enable);
 
-void *qcom_glink_prepare_da_for_cpu(u64 da, size_t len);
+struct qcom_glink_mem_entry;
+void qcom_glink_mem_entry_put(struct qcom_glink_mem_entry *mem);
+void *qcom_glink_prepare_da_for_cpu(u64 da, size_t len,
+				    struct qcom_glink_mem_entry **entry);
 
 #endif

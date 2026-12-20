@@ -38,12 +38,12 @@ static uint64_t bootup_request;
 struct memshare_driver {
 	struct device *dev;
 	struct mutex mem_share;
-	struct mutex mem_free;
 	struct work_struct memshare_init_work;
 };
 
 struct memshare_child {
 	int client_id;
+	int index;
 	uint32_t dynamic_size;
 	struct device *dev;
 	struct qcom_glink_mem_entry *mem_entry;
@@ -51,12 +51,16 @@ struct memshare_child {
 	struct kobject *client_kobject;
 	struct kobject kobject_member;
 	const char *client_name;
+	bool reserved_mem;
 };
 
 static struct memshare_driver *memsh_drv;
+static void *memshare_ssr_cookie;
 static struct memshare_child *memsh_child[MAX_CLIENTS];
 static struct mem_blocks memblock[MAX_CLIENTS];
 static uint32_t num_clients;
+
+static int memshare_release_allocation(int index);
 
 static inline bool is_shared_mapping(struct mem_blocks *mb)
 {
@@ -83,6 +87,8 @@ static int check_client(int client_id, int proc, int request)
 			"memshare: No registered client for the client_id: %d, adding a new client\n",
 			client_id);
 		/* Add a new client */
+		if (num_clients >= MAX_CLIENTS)
+			return found;
 		for (i = 0; i < MAX_CLIENTS; i++) {
 			if (memblock[i].client_id == DHMS_MEM_CLIENT_INVALID) {
 				memblock[i].client_id = client_id;
@@ -104,6 +110,9 @@ static void free_client(int id)
 	memblock[id].virtual_addr = 0;
 	memblock[id].allotted = 0;
 	memblock[id].guarantee = 0;
+	memblock[id].size = 0;
+	memblock[id].alloc_request = 0;
+	memblock[id].free_memory = 0;
 	memblock[id].sequence_id = -1;
 	memblock[id].hyp_mapping = 0;
 	memblock[id].memory_type = MEMORY_CMA;
@@ -116,11 +125,11 @@ static void fill_alloc_response(struct mem_alloc_generic_resp_msg_v01 *resp,
 {
 	resp->sequence_id_valid = 1;
 	resp->sequence_id = memblock[id].sequence_id;
-	resp->dhms_mem_alloc_addr_info_valid = 1;
-	resp->dhms_mem_alloc_addr_info_len = 1;
-	resp->dhms_mem_alloc_addr_info[0].phy_addr = memblock[id].phy_addr;
-	resp->dhms_mem_alloc_addr_info[0].num_bytes = memblock[id].size;
 	if (!*flag) {
+		resp->dhms_mem_alloc_addr_info_valid = 1;
+		resp->dhms_mem_alloc_addr_info_len = 1;
+		resp->dhms_mem_alloc_addr_info[0].phy_addr = memblock[id].phy_addr;
+		resp->dhms_mem_alloc_addr_info[0].num_bytes = memblock[id].size;
 		resp->resp.result = QMI_RESULT_SUCCESS_V01;
 		resp->resp.error = QMI_ERR_NONE_V01;
 	} else {
@@ -129,24 +138,21 @@ static void fill_alloc_response(struct mem_alloc_generic_resp_msg_v01 *resp,
 	}
 }
 
+static void memshare_reset_memblock(int index)
+{
+	memset(&memblock[index], 0, sizeof(memblock[index]));
+	memblock[index].client_id = DHMS_MEM_CLIENT_INVALID;
+	memblock[index].peripheral = -1;
+	memblock[index].sequence_id = -1;
+	memblock[index].memory_type = MEMORY_CMA;
+}
+
 static void initialize_client(void)
 {
 	int i;
 
-	for (i = 0; i < MAX_CLIENTS; i++) {
-		memblock[i].subdev = NULL;
-		memblock[i].allotted = 0;
-		memblock[i].size = 0;
-		memblock[i].guarantee = 0;
-		memblock[i].phy_addr = 0;
-		memblock[i].virtual_addr = 0;
-		memblock[i].client_id = DHMS_MEM_CLIENT_INVALID;
-		memblock[i].peripheral = -1;
-		memblock[i].sequence_id = -1;
-		memblock[i].memory_type = MEMORY_CMA;
-		memblock[i].hyp_mapping = 0;
-		memblock[i].ssr_ramdump = false;
-	}
+	for (i = 0; i < MAX_CLIENTS; i++)
+		memshare_reset_memblock(i);
 }
 
 static int shared_hyp_unmapping(int index)
@@ -159,7 +165,13 @@ static int shared_hyp_unmapping(int index)
 		  .perm = PERM_READ | PERM_WRITE | PERM_EXEC }
 	};
 
+	if (index < 0 || index >= MAX_CLIENTS)
+		return -EINVAL;
+	if (!memblock[index].phy_addr || !memblock[index].size)
+		return -EINVAL;
 	source = &memblock[index].hyp_map_info;
+	if (!source->num_vmids || source->num_vmids > ARRAY_SIZE(source->vmids))
+		return -EINVAL;
 	for (j = 0; j < source->num_vmids; j++)
 		source_vmids |= BIT(source->vmids[j]);
 
@@ -185,14 +197,18 @@ static void memshare_collect_ssr_ramdump(int index)
 	}
 
 	if (!memblock[index].subdev) {
-		memblock[index].subdev = root_device_register(devm_kasprintf(memsh_drv->dev,
+		struct device *subdev;
+
+		subdev = root_device_register(devm_kasprintf(memsh_drv->dev,
 			GFP_KERNEL, "memshare_client_id-%d", memblock[index].client_id));
-		if (IS_ERR(memblock[index].subdev)) {
+		if (IS_ERR(subdev)) {
 			dev_err(memsh_drv->dev,
 				"msm_memshare: %s: Failed to register dump device for: %d\n",
 				__func__, memblock[index].client_id);
+			memblock[index].subdev = NULL;
 			return;
 		}
+		memblock[index].subdev = subdev;
 	}
 
 	ret = shared_hyp_unmapping(index);
@@ -227,7 +243,7 @@ static void memshare_collect_ssr_ramdump(int index)
 static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
 					void *_cmd)
 {
-	int i, ret, size = 0;
+	int i, ret;
 	struct memshare_child *client_node = NULL;
 
 	mutex_lock(&memsh_drv->mem_share);
@@ -265,7 +281,6 @@ static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
 		dev_info(memsh_drv->dev, "memshare: QCOM_SSR_AFTER_POWERUP: Modem has booted up\n");
 		for (i = 0; i < MAX_CLIENTS; i++) {
 			client_node = memsh_child[i];
-			size = memblock[i].size;
 			if (memblock[i].free_memory > 0 &&
 					bootup_request >= 2) {
 				memblock[i].free_memory -= 1;
@@ -279,31 +294,14 @@ static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
 				DHMS_MEM_PROC_MPSS_V01 &&
 				!memblock[i].guarantee &&
 				!memblock[i].client_request &&
-				memblock[i].allotted) {
-
-				if (memblock[i].hyp_mapping) {
-					ret = shared_hyp_unmapping(i);
-					if (ret) {
-						dev_err(memsh_drv->dev,
-						"memshare: %s: scm_assign_mem: ret: %d, client-id: %d\n",
-						    __func__, ret, memblock[i].client_id);
-						continue;
-					}
-				}
-
-				if (memblock[i].guard_band) {
-				/*
-				 *	Check if the client required guard band
-				 *	support so the memory region of client's
-				 *	size + guard bytes of 4K can be freed.
-				 */
-					size += MEMSHARE_GUARD_BYTES;
-				}
-				dma_free_attrs(client_node->dev,
-					size, memblock[i].virtual_addr,
-					memblock[i].phy_addr,
-					attrs);
-				free_client(i);
+				!memblock[i].alloc_request &&
+				memblock[i].allotted &&
+				client_node) {
+				ret = memshare_release_allocation(i);
+				if (ret)
+					dev_err(memsh_drv->dev,
+					"memshare: %s: failed to release client-id: %d, ret: %d\n",
+					    __func__, memblock[i].client_id, ret);
 			}
 		}
 		bootup_request++;
@@ -323,7 +321,7 @@ static struct notifier_block nb = {
 	.notifier_call = modem_notifier_cb,
 };
 
-static void shared_hyp_mapping(int index)
+static int shared_hyp_mapping(int index)
 {
 	u64 source_vmlist[] = {BIT(QCOM_SCM_VMID_HLOS)};
 	struct memshare_hyp_mapping *dest;
@@ -331,17 +329,23 @@ static void shared_hyp_mapping(int index)
 	struct mem_blocks *mb;
 	int ret, j;
 
-	if (index >= MAX_CLIENTS) {
+	if (index < 0 || index >= MAX_CLIENTS) {
 		dev_err(memsh_drv->dev,
 			"memshare: hypervisor mapping failure for invalid client\n");
-		return;
+		return -EINVAL;
 	}
 	mb = &memblock[index];
+	if (mb->hyp_mapping)
+		return 0;
+	if (!mb->phy_addr || !mb->size)
+		return -EINVAL;
 	dest = &mb->hyp_map_info;
+	if (!dest->num_vmids || dest->num_vmids > ARRAY_SIZE(dest->vmids))
+		return -EINVAL;
 
 	newvm = kcalloc(dest->num_vmids, sizeof(struct qcom_scm_vmperm), GFP_KERNEL);
 	if (!newvm)
-		return;
+		return -ENOMEM;
 
 	for (j = 0; j < dest->num_vmids; j++) {
 		newvm[j].vmid = dest->vmids[j];
@@ -350,12 +354,73 @@ static void shared_hyp_mapping(int index)
 	ret = qcom_scm_assign_mem(mb->phy_addr, mb->size, source_vmlist,
 			      newvm, dest->num_vmids);
 	kfree(newvm);
-	if (ret != 0) {
+	if (ret) {
 		dev_err(memsh_drv->dev, "memshare: qcom_scm_assign_mem failed size: %u, err: %d\n",
 				mb->size, ret);
-		return;
+		return ret;
 	}
 	mb->hyp_mapping = 1;
+	return 0;
+}
+
+static int memshare_release_allocation(int index)
+{
+	struct memshare_child *client_node;
+	struct mem_blocks *mb;
+	unsigned int size;
+	int ret;
+
+	if (index < 0 || index >= MAX_CLIENTS)
+		return -EINVAL;
+
+	mb = &memblock[index];
+	if (!mb->allotted)
+		return 0;
+
+	if (index >= num_clients || !memsh_child[index] ||
+	    memsh_child[index]->client_id != mb->client_id) {
+		dev_err(memsh_drv->dev,
+			"memshare: no valid client node for index: %d client_id: %u\n",
+			index, mb->client_id);
+		return -EINVAL;
+	}
+	client_node = memsh_child[index];
+
+	/*
+	 * The GLINK entry must stop accepting new DA lookups and all RX
+	 * intents must drop their references while the hypervisor mapping and
+	 * DMA allocation are still valid.  qcom_glink_mem_entry_free()
+	 * unregisters the entry first and then waits for the last reference,
+	 * so no new lookup can race with the teardown.
+	 */
+	if (client_node->mem_entry) {
+		qcom_glink_mem_entry_free(client_node->mem_entry);
+		client_node->mem_entry = NULL;
+	}
+
+	if (mb->hyp_mapping) {
+		ret = shared_hyp_unmapping(index);
+		if (ret) {
+			/*
+			 * Keep allotted/hyp_mapping/DMA state intact so the
+			 * release can be retried later.  The GLINK entry is
+			 * already gone and its pointer is NULL, so a retry will
+			 * not unregister or drain it twice.
+			 */
+			dev_err(memsh_drv->dev,
+				"memshare: failed to unmap client_id: %u, ret: %d\n",
+				mb->client_id, ret);
+			return ret;
+		}
+	}
+
+	size = mb->size;
+	if (mb->guard_band)
+		size += MEMSHARE_GUARD_BYTES;
+	dma_free_attrs(client_node->dev, size, mb->virtual_addr,
+		       mb->phy_addr, attrs);
+	free_client(index);
+	return 0;
 }
 
 static void handle_alloc_generic_req(struct qmi_handle *handle,
@@ -364,113 +429,148 @@ static void handle_alloc_generic_req(struct qmi_handle *handle,
 	struct mem_alloc_generic_req_msg_v01 *alloc_req;
 	struct mem_alloc_generic_resp_msg_v01 *alloc_resp;
 	struct memshare_child *client_node = NULL;
-	int rc, resp = 0, i;
+	struct qcom_glink_mem_entry *entry;
+	int rc, resp = 0;
 	int index = DHMS_MEM_CLIENT_INVALID;
 	uint32_t size = 0;
+	bool newly_allocated = false;
 
 	mutex_lock(&memsh_drv->mem_share);
 	alloc_req = (struct mem_alloc_generic_req_msg_v01 *)decoded_msg;
 	dev_info(memsh_drv->dev,
 		"memshare_alloc: memory alloc request received for client id: %d, proc_id: %d, request size: %d\n",
 		alloc_req->client_id, alloc_req->proc_id, alloc_req->num_bytes);
-	alloc_resp = kzalloc(sizeof(*alloc_resp),
-					GFP_KERNEL);
+	alloc_resp = kzalloc(sizeof(*alloc_resp), GFP_KERNEL);
 	if (!alloc_resp) {
 		mutex_unlock(&memsh_drv->mem_share);
 		return;
 	}
 	alloc_resp->resp.result = QMI_RESULT_FAILURE_V01;
 	alloc_resp->resp.error = QMI_ERR_NO_MEMORY_V01;
-	index = check_client(alloc_req->client_id, alloc_req->proc_id,
-								CHECK);
+	index = check_client(alloc_req->client_id, alloc_req->proc_id, CHECK);
 
-	if (index >= MAX_CLIENTS) {
+	if (index < 0 || index >= num_clients) {
 		dev_err(memsh_drv->dev,
 			"memshare_alloc: client not found for index: %d, requested client: %d, proc_id: %d\n",
 			index, alloc_req->client_id, alloc_req->proc_id);
-		mutex_unlock(&memsh_drv->mem_share);
-		goto resp_send;
+		goto resp_send_locked;
 	}
 
-	for (i = 0; i < num_clients; i++) {
-		if (memsh_child[i]->client_id == alloc_req->client_id) {
-			client_node = memsh_child[i];
-			dev_dbg(memsh_drv->dev,
-				"memshare_alloc: found client with client_id: %d, index: %d\n",
-				alloc_req->client_id, index);
-			break;
-		}
-	}
-
-	if (!client_node) {
+	client_node = memsh_child[index];
+	if (!client_node || client_node->client_id != alloc_req->client_id) {
 		dev_err(memsh_drv->dev,
-			"memshare_alloc: No valid client node found\n");
-		mutex_unlock(&memsh_drv->mem_share);
-		goto resp_send;
+			"memshare_alloc: No valid client node found for index: %d\n",
+			index);
+		goto resp_send_locked;
 	}
+	dev_dbg(memsh_drv->dev,
+		"memshare_alloc: found client with client_id: %d, index: %d\n",
+		alloc_req->client_id, index);
 
 	if (!memblock[index].allotted && alloc_req->num_bytes > 0) {
+		uint32_t req_bytes = alloc_req->num_bytes;
 
-		if (alloc_req->num_bytes > memblock[index].init_size)
-			alloc_req->num_bytes = memblock[index].init_size;
+		if (req_bytes > memblock[index].init_size)
+			req_bytes = memblock[index].init_size;
 
 		if (client_node->dynamic_size) {
-
 			if (client_node->dynamic_size > memblock[index].dynamic_size_max)
 				client_node->dynamic_size = memblock[index].dynamic_size_max;
 
-			alloc_req->num_bytes = client_node->dynamic_size;
+			req_bytes = client_node->dynamic_size;
 		}
 
-		if (memblock[index].guard_band)
-			size = alloc_req->num_bytes + MEMSHARE_GUARD_BYTES;
-		else
-			size = alloc_req->num_bytes;
-
-		rc = memshare_alloc(client_node->dev, size,
-					&memblock[index]);
-		if (rc) {
+		if (!req_bytes) {
 			dev_err(memsh_drv->dev,
-				"memshare_alloc: unable to allocate memory of size: %d for requested client\n",
-				size);
+				"memshare_alloc: zero-sized allocation for client: %d\n",
+				alloc_req->client_id);
 			resp = 1;
-		}
-		if (!resp) {
-			memblock[index].allotted = 1;
-			memblock[index].size = alloc_req->num_bytes;
-			memblock[index].peripheral = alloc_req->proc_id;
+		} else {
+			size = req_bytes;
+			if (memblock[index].guard_band)
+				size += MEMSHARE_GUARD_BYTES;
+
+			rc = memshare_alloc(client_node->dev, size,
+						&memblock[index]);
+			if (rc) {
+				dev_err(memsh_drv->dev,
+					"memshare_alloc: unable to allocate memory of size: %d for requested client\n",
+					size);
+				resp = 1;
+			} else {
+				newly_allocated = true;
+				memblock[index].allotted = 1;
+				memblock[index].size = req_bytes;
+				memblock[index].peripheral = alloc_req->proc_id;
+			}
 		}
 	}
 
-	if (is_shared_mapping(&memblock[index])) {
-		struct mem_blocks *mb = &memblock[index];
-
-		client_node->mem_entry = qcom_glink_mem_entry_init(client_node->dev,
-				mb->virtual_addr, mb->phy_addr, mb->size, mb->phy_addr);
+	if (!resp && !memblock[index].allotted) {
+		dev_err(memsh_drv->dev,
+			"memshare_alloc: no allocation available for client: %d\n",
+			alloc_req->client_id);
+		resp = 1;
 	}
+
+	if (!resp && memblock[index].allotted) {
+		if (!memblock[index].hyp_mapping) {
+			rc = shared_hyp_mapping(index);
+			if (rc) {
+				dev_err(memsh_drv->dev,
+					"memshare_alloc: hypervisor mapping failed for client: %d, rc: %d\n",
+					alloc_req->client_id, rc);
+				resp = 1;
+			}
+		}
+		if (!resp && is_shared_mapping(&memblock[index]) &&
+		    !client_node->mem_entry) {
+			entry = qcom_glink_mem_entry_init(client_node->dev,
+					memblock[index].virtual_addr,
+					memblock[index].phy_addr,
+					memblock[index].size,
+					memblock[index].phy_addr);
+			if (!entry) {
+				dev_err(memsh_drv->dev,
+					"memshare_alloc: failed to register shared memory for client: %d\n",
+					alloc_req->client_id);
+				resp = 1;
+			} else {
+				client_node->mem_entry = entry;
+			}
+		}
+	}
+
+	if (resp && newly_allocated) {
+		rc = memshare_release_allocation(index);
+		if (rc)
+			dev_err(memsh_drv->dev,
+				"memshare_alloc: failed to roll back allocation for client: %d, rc: %d\n",
+				alloc_req->client_id, rc);
+	}
+
+	if (!resp) {
+		if (newly_allocated)
+			memblock[index].free_memory += 1;
+		memblock[index].alloc_request = 1;
+	}
+	memblock[index].sequence_id = alloc_req->sequence_id;
 	dev_dbg(memsh_drv->dev,
 		"memshare_alloc: free memory count for client id: %d = %d\n",
 		memblock[index].client_id, memblock[index].free_memory);
 
-	memblock[index].sequence_id = alloc_req->sequence_id;
-	memblock[index].alloc_request = 1;
-
 	fill_alloc_response(alloc_resp, index, &resp);
-	/*
-	 * Perform the Hypervisor mapping in order to avoid XPU viloation
-	 * to the allocated region for Modem Clients
-	 */
-	if (!memblock[index].hyp_mapping &&
-		memblock[index].allotted)
-		shared_hyp_mapping(index);
 	mutex_unlock(&memsh_drv->mem_share);
 	dev_info(memsh_drv->dev,
 		"memshare_alloc: client_id: %d, alloc_resp.num_bytes: %d, alloc_resp.resp.result: %lx\n",
 		alloc_req->client_id,
 		alloc_resp->dhms_mem_alloc_addr_info[0].num_bytes,
 		(unsigned long)alloc_resp->resp.result);
+	goto send_response;
 
-resp_send:
+resp_send_locked:
+	mutex_unlock(&memsh_drv->mem_share);
+send_response:
 	rc = qmi_send_response(mem_share_svc_handle, sq, txn,
 			  MEM_ALLOC_GENERIC_RESP_MSG_V01,
 			  sizeof(struct mem_alloc_generic_resp_msg_v01),
@@ -487,18 +587,12 @@ resp_send:
 static void handle_free_generic_req(struct qmi_handle *handle,
 	struct sockaddr_qrtr *sq, struct qmi_txn *txn, const void *decoded_msg)
 {
-	u64 source_vmids = 0;
 	struct mem_free_generic_req_msg_v01 *free_req;
 	struct mem_free_generic_resp_msg_v01 free_resp;
 	struct memshare_child *client_node = NULL;
-	int rc, flag = 0, ret = 0, size = 0, i, j;
-	int index = DHMS_MEM_CLIENT_INVALID;
-	struct qcom_scm_vmperm dest_vmids[] = {
-		{ .vmid = QCOM_SCM_VMID_HLOS,
-		  .perm = PERM_READ | PERM_WRITE | PERM_EXEC }
-	};
+	int rc, index = DHMS_MEM_CLIENT_INVALID;
 
-	mutex_lock(&memsh_drv->mem_free);
+	mutex_lock(&memsh_drv->mem_share);
 	free_req = (struct mem_free_generic_req_msg_v01 *)decoded_msg;
 	memset(&free_resp, 0, sizeof(free_resp));
 	free_resp.resp.error = QMI_ERR_INTERNAL_V01;
@@ -509,95 +603,53 @@ static void handle_free_generic_req(struct qmi_handle *handle,
 
 	index = check_client(free_req->client_id, free_req->proc_id, FREE);
 
-	if (index >= MAX_CLIENTS) {
+	if (index < 0 || index >= num_clients) {
 		dev_err(memsh_drv->dev, "memshare_free: invalid client request to free memory\n");
-		flag = 1;
-	}
-
-	for (i = 0; i < num_clients; i++) {
-		if (memsh_child[i]->client_id == free_req->client_id) {
-			client_node = memsh_child[i];
-			dev_info(memsh_drv->dev,
-				"memshare_free: found client with client_id: %d, index: %d\n",
-				free_req->client_id, index);
-			break;
-		}
-	}
-
-	if (!client_node) {
-		dev_err(memsh_drv->dev,
-			"memshare_free: No valid client node found\n");
-		mutex_unlock(&memsh_drv->mem_free);
-		goto resp_fill;
-	}
-
-	if (client_node->mem_entry) {
-		qcom_glink_mem_entry_free(client_node->mem_entry);
-		client_node->mem_entry = NULL;
-	}
-
-	if (!flag && !memblock[index].guarantee &&
-				!memblock[index].client_request &&
-				memblock[index].allotted) {
-		struct memshare_hyp_mapping *source;
-
-		dev_dbg(memsh_drv->dev,
-			"memshare_free: hypervisor unmapping for free_req->client_id: %d - size: %d\n",
-			free_req->client_id, memblock[index].size);
-
-		source = &memblock[index].hyp_map_info;
-		for (j = 0; j < source->num_vmids; j++)
-			source_vmids |= BIT(source->vmids[j]);
-
-		ret = qcom_scm_assign_mem(memblock[index].phy_addr, memblock[index].size,
-				      &source_vmids,
-				      dest_vmids, 1);
-		if (ret && memblock[index].hyp_mapping == 1) {
-		/*
-		 * This is an error case as hyp mapping was successful
-		 * earlier but during unmap it lead to failure.
-		 */
-			dev_err(memsh_drv->dev,
-				"memshare_free: failed to unmap the region for client id:%d\n",
-				index);
-		}
-		size = memblock[index].size;
-		if (memblock[index].guard_band) {
-		/*
-		 *	Check if the client required guard band support so
-		 *	the memory region of client's size + guard
-		 *	bytes of 4K can be freed
-		 */
-			size += MEMSHARE_GUARD_BYTES;
-		}
-		dma_free_attrs(client_node->dev, size,
-			memblock[index].virtual_addr,
-			memblock[index].phy_addr,
-			attrs);
-		free_client(index);
-	} else {
-		dev_err(memsh_drv->dev,
-			"memshare_free: cannot free the memory for a guaranteed client (client index: %d)\n",
-			index);
-	}
-
-	if (flag) {
-		free_resp.resp.result = QMI_RESULT_FAILURE_V01;
 		free_resp.resp.error = QMI_ERR_INVALID_ID_V01;
-	} else {
-		free_resp.resp.result = QMI_RESULT_SUCCESS_V01;
-		free_resp.resp.error = QMI_ERR_NONE_V01;
+		goto out;
 	}
 
+	client_node = memsh_child[index];
+	if (!client_node || client_node->client_id != free_req->client_id) {
+		dev_err(memsh_drv->dev,
+			"memshare_free: No valid client node found for index: %d\n",
+			index);
+		free_resp.resp.error = QMI_ERR_INVALID_ID_V01;
+		goto out;
+	}
+	dev_info(memsh_drv->dev,
+		"memshare_free: found client with client_id: %d, index: %d\n",
+		free_req->client_id, index);
+
+	if (memblock[index].guarantee || memblock[index].client_request ||
+	    !memblock[index].allotted) {
+		dev_err(memsh_drv->dev,
+			"memshare_free: cannot free memory for client: %d (guarantee: %u, client_request: %u, allotted: %u)\n",
+			free_req->client_id, memblock[index].guarantee,
+			memblock[index].client_request, memblock[index].allotted);
+		goto out;
+	}
+
+	rc = memshare_release_allocation(index);
+	if (rc) {
+		dev_err(memsh_drv->dev,
+			"memshare_free: failed to release memory for client: %d, rc: %d\n",
+			free_req->client_id, rc);
+		goto out;
+	}
+
+	free_resp.resp.result = QMI_RESULT_SUCCESS_V01;
+	free_resp.resp.error = QMI_ERR_NONE_V01;
+
+out:
 	dev_info(memsh_drv->dev,
 		"memshare_free: free_req->client_id: %d, free_resp.resp.result: %d\n",
 		free_req->client_id, free_resp.resp.result);
-	mutex_unlock(&memsh_drv->mem_free);
+	mutex_unlock(&memsh_drv->mem_share);
 
-resp_fill:
 	rc = qmi_send_response(mem_share_svc_handle, sq, txn,
 			  MEM_FREE_GENERIC_RESP_MSG_V01,
-			  MEM_FREE_REQ_MAX_MSG_LEN_V01,
+			  sizeof(struct mem_free_generic_resp_msg_v01),
 			  mem_free_generic_resp_msg_data_v01_ei, &free_resp);
 	if (rc < 0)
 		dev_err(memsh_drv->dev,
@@ -607,7 +659,7 @@ resp_fill:
 static void handle_query_size_req(struct qmi_handle *handle,
 	struct sockaddr_qrtr *sq, struct qmi_txn *txn, const void *decoded_msg)
 {
-	int rc, i, index = DHMS_MEM_CLIENT_INVALID;
+	int rc, index = DHMS_MEM_CLIENT_INVALID;
 	struct mem_query_size_req_msg_v01 *query_req;
 	struct mem_query_size_rsp_msg_v01 *query_resp;
 	struct memshare_child *client_node = NULL;
@@ -629,7 +681,7 @@ static void handle_query_size_req(struct qmi_handle *handle,
 	index = check_client(query_req->client_id, query_req->proc_id,
 								CHECK);
 
-	if (index >= MAX_CLIENTS) {
+	if (index < 0 || index >= num_clients) {
 		dev_err(memsh_drv->dev,
 			"memshare_query: client not found, requested client: %d, proc_id: %d\n",
 			query_req->client_id, query_req->proc_id);
@@ -637,22 +689,16 @@ static void handle_query_size_req(struct qmi_handle *handle,
 		goto resp_fill;
 	}
 
-	for (i = 0; i < num_clients; i++) {
-		if (memsh_child[i]->client_id == query_req->client_id) {
-			client_node = memsh_child[i];
-			dev_dbg(memsh_drv->dev,
-				"memshare_query: found client with client_id: %d, index: %d\n",
-				query_req->client_id, index);
-			break;
-		}
-	}
-
-	if (!client_node) {
+	client_node = memsh_child[index];
+	if (!client_node || client_node->client_id != query_req->client_id) {
 		dev_err(memsh_drv->dev,
 			"memshare_query: No valid client node found\n");
 		mutex_unlock(&memsh_drv->mem_share);
 		goto resp_fill;
 	}
+	dev_dbg(memsh_drv->dev,
+		"memshare_query: found client with client_id: %d, index: %d\n",
+		query_req->client_id, index);
 
 	if (memblock[index].init_size) {
 		query_resp->size_valid = 1;
@@ -681,7 +727,7 @@ resp_fill:
 		(unsigned long)query_resp->resp.result);
 	rc = qmi_send_response(mem_share_svc_handle, sq, txn,
 			  MEM_QUERY_SIZE_RESP_MSG_V01,
-			  MEM_QUERY_MAX_MSG_LEN_V01,
+			  sizeof(*query_resp),
 			  mem_query_size_resp_msg_data_v01_ei, query_resp);
 	if (rc < 0)
 		dev_err(memsh_drv->dev,
@@ -738,6 +784,8 @@ int memshare_alloc(struct device *dev,
 		return -ENOMEM;
 	}
 
+	pblk->virtual_addr = NULL;
+	pblk->phy_addr = 0;
 	pblk->virtual_addr = dma_alloc_attrs(dev, block_size,
 						&pblk->phy_addr, GFP_KERNEL,
 						attrs);
@@ -757,7 +805,7 @@ static void memshare_init_worker(struct work_struct *work)
 		return;
 
 	rc = qmi_handle_init(mem_share_svc_handle,
-		sizeof(struct qmi_elem_info),
+		sizeof(struct mem_free_generic_req_msg_v01),
 		&server_ops, qmi_memshare_handlers);
 	if (rc < 0) {
 		dev_err(memsh_drv->dev,
@@ -786,8 +834,8 @@ static ssize_t dynamic_size_show(struct kobject *kobj, struct kobj_attribute *at
 {
 	struct memshare_child *client = NULL;
 
-	for (int i = 0; i < MAX_CLIENTS; i++) {
-		if (memsh_child[i]->client_kobject == kobj) {
+	for (int i = 0; i < num_clients; i++) {
+		if (memsh_child[i] && memsh_child[i]->client_kobject == kobj) {
 			client = memsh_child[i];
 			dev_dbg(memsh_drv->dev, "memshare: client match with id: %d\n",
 				client->client_id);
@@ -809,8 +857,8 @@ static ssize_t dynamic_size_store(struct kobject *kobj, struct kobj_attribute *a
 	struct memshare_child *client = NULL;
 	int ret;
 
-	for (int i = 0; i < MAX_CLIENTS; i++) {
-		if (memsh_child[i]->client_kobject == kobj) {
+	for (int i = 0; i < num_clients; i++) {
+		if (memsh_child[i] && memsh_child[i]->client_kobject == kobj) {
 			client = memsh_child[i];
 			dev_dbg(memsh_drv->dev, "memshare: client match with id: %d\n",
 				client->client_id);
@@ -844,31 +892,119 @@ static const struct attribute_group memshare_attribute_group = {
 	.attrs = memshare_attributes,
 };
 
+static void memshare_child_release_reserved(struct memshare_child *child)
+{
+	if (!child || !child->reserved_mem)
+		return;
+
+	of_reserved_mem_device_release(child->dev);
+	child->reserved_mem = false;
+}
+
+static void memshare_child_cleanup_sysfs(struct memshare_child *child)
+{
+	if (!child->client_kobject)
+		return;
+
+	sysfs_remove_group(child->client_kobject, &child->client_attr_grp);
+	kobject_put(child->client_kobject);
+	child->client_kobject = NULL;
+}
+
+static void memshare_child_cleanup_subdev(int index)
+{
+	if (index < 0 || index >= MAX_CLIENTS)
+		return;
+
+	if (memblock[index].subdev) {
+		if (!IS_ERR(memblock[index].subdev))
+			root_device_unregister(memblock[index].subdev);
+		memblock[index].subdev = NULL;
+	}
+}
+
+/*
+ * Destroy a child whose DMA allocation has already been released.  The caller
+ * must hold mem_share and must have verified that memblock[index].allotted is
+ * clear.  The GLINK entry is owned exclusively by
+ * memshare_release_allocation(), which has already cleared mem_entry.
+ */
+static void memshare_child_destroy(struct memshare_child *child, int index)
+{
+	struct device *dev;
+	struct platform_device *pdev;
+
+	if (!child)
+		return;
+
+	WARN_ON_ONCE(index < 0 || index >= MAX_CLIENTS ||
+		     memblock[index].allotted);
+
+	memshare_child_cleanup_sysfs(child);
+	memshare_child_cleanup_subdev(index);
+	memshare_child_release_reserved(child);
+	if (index >= 0 && index < MAX_CLIENTS) {
+		if (memsh_child[index] == child)
+			memsh_child[index] = NULL;
+		memshare_reset_memblock(index);
+	}
+	dev = child->dev;
+	pdev = to_platform_device(dev);
+	platform_set_drvdata(pdev, NULL);
+	kfree(child);
+	/* Balance the reference taken when the child object was created. */
+	put_device(dev);
+}
+
 static int memshare_child_probe(struct platform_device *pdev)
 {
-	int rc;
+	int rc, index;
 	uint32_t size, client_id;
 	uint32_t dynamic_size_max;
 	const char *name;
 	char kobject_name[SYSFS_NAME_LEN];
 	struct memshare_child *drv;
 	struct device_node *mem_node;
+	struct device *subdev;
 
-	drv = devm_kzalloc(&pdev->dev, sizeof(struct memshare_child),
-							GFP_KERNEL);
+	if (num_clients >= MAX_CLIENTS) {
+		dev_err(&pdev->dev, "memshare: too many clients\n");
+		return -ENOSPC;
+	}
+	index = num_clients;
 
+	/*
+	 * The child object may outlive the driver binding if a rollback or
+	 * remove cannot complete because the hypervisor unmap failed.  Do not
+	 * use devm_kzalloc() here: driver core would free it (and drop the
+	 * platform device) even though memblock[]/memsh_child[] still need it
+	 * as the cleanup reference.  Keep an explicit device reference until
+	 * memshare_child_destroy() succeeds.
+	 */
+	drv = kzalloc(sizeof(struct memshare_child), GFP_KERNEL);
 	if (!drv)
 		return -ENOMEM;
+	if (!get_device(&pdev->dev)) {
+		kfree(drv);
+		return -ENODEV;
+	}
 
 	drv->dev = &pdev->dev;
+	drv->index = index;
 	platform_set_drvdata(pdev, drv);
+
+	memset(&memblock[index], 0, sizeof(memblock[index]));
+	memblock[index].client_id = DHMS_MEM_CLIENT_INVALID;
+	memblock[index].peripheral = -1;
+	memblock[index].sequence_id = -1;
+	memblock[index].memory_type = MEMORY_CMA;
 
 	rc = of_property_read_u32(pdev->dev.of_node, "qcom,peripheral-size",
 						&size);
 	if (rc) {
 		dev_err(drv->dev, "memshare: Error reading size of clients, rc: %d\n",
 				rc);
-		return rc;
+		goto err_release;
 	}
 
 	rc = of_property_read_u32(pdev->dev.of_node, "qcom,client-id",
@@ -876,37 +1012,37 @@ static int memshare_child_probe(struct platform_device *pdev)
 	if (rc) {
 		dev_err(memsh_drv->dev, "memshare: Error reading client id, rc: %d\n",
 				rc);
-		return rc;
+		goto err_release;
 	}
 
-	memblock[num_clients].guarantee = of_property_read_bool(
+	memblock[index].guarantee = of_property_read_bool(
 							pdev->dev.of_node,
 							"qcom,allocate-boot-time");
 
-	memblock[num_clients].client_request = of_property_read_bool(
+	memblock[index].client_request = of_property_read_bool(
 							pdev->dev.of_node,
 							"qcom,allocate-on-request");
 
-	memblock[num_clients].guard_band = of_property_read_bool(
+	memblock[index].guard_band = of_property_read_bool(
 							pdev->dev.of_node,
 							"qcom,guard-band");
 
-	memblock[num_clients].ssr_ramdump = of_property_read_bool(
+	memblock[index].ssr_ramdump = of_property_read_bool(
 							pdev->dev.of_node,
 							"qcom,ssr-ramdump");
 
 	/* If the shared property is set, allow access from both HLOS and peripheral */
 	if (of_property_read_bool(pdev->dev.of_node, "qcom,shared")) {
-		memblock[num_clients].hyp_map_info.num_vmids = 2;
-		memblock[num_clients].hyp_map_info.vmids[0] = VMID_HLOS;
-		memblock[num_clients].hyp_map_info.vmids[1] = VMID_MSS_MSA;
-		memblock[num_clients].hyp_map_info.perms[0] = PERM_READ | PERM_WRITE;
-		memblock[num_clients].hyp_map_info.perms[1] = PERM_READ | PERM_WRITE;
+		memblock[index].hyp_map_info.num_vmids = 2;
+		memblock[index].hyp_map_info.vmids[0] = VMID_HLOS;
+		memblock[index].hyp_map_info.vmids[1] = VMID_MSS_MSA;
+		memblock[index].hyp_map_info.perms[0] = PERM_READ | PERM_WRITE;
+		memblock[index].hyp_map_info.perms[1] = PERM_READ | PERM_WRITE;
 
 	} else {
-		memblock[num_clients].hyp_map_info.num_vmids = 1;
-		memblock[num_clients].hyp_map_info.vmids[0] = VMID_MSS_MSA;
-		memblock[num_clients].hyp_map_info.perms[0] = PERM_READ | PERM_WRITE;
+		memblock[index].hyp_map_info.num_vmids = 1;
+		memblock[index].hyp_map_info.vmids[0] = VMID_MSS_MSA;
+		memblock[index].hyp_map_info.perms[0] = PERM_READ | PERM_WRITE;
 	}
 
 	rc = of_property_read_string(pdev->dev.of_node, "label",
@@ -914,29 +1050,30 @@ static int memshare_child_probe(struct platform_device *pdev)
 	if (rc) {
 		dev_err(memsh_drv->dev, "memshare: Error reading peripheral info for client, rc: %d\n",
 					rc);
-		return rc;
+		goto err_release;
 	}
 
 	if (strcmp(name, "modem") == 0)
-		memblock[num_clients].peripheral = DHMS_MEM_PROC_MPSS_V01;
+		memblock[index].peripheral = DHMS_MEM_PROC_MPSS_V01;
 	else if (strcmp(name, "adsp") == 0)
-		memblock[num_clients].peripheral = DHMS_MEM_PROC_ADSP_V01;
+		memblock[index].peripheral = DHMS_MEM_PROC_ADSP_V01;
 	else if (strcmp(name, "wcnss") == 0)
-		memblock[num_clients].peripheral = DHMS_MEM_PROC_WCNSS_V01;
+		memblock[index].peripheral = DHMS_MEM_PROC_WCNSS_V01;
 
-	memblock[num_clients].init_size = size;
-	memblock[num_clients].client_id = client_id;
+	memblock[index].init_size = size;
+	memblock[index].client_id = client_id;
 	drv->client_id = client_id;
 
 	mem_node = of_parse_phandle(pdev->dev.of_node, "memory-region", 0);
-	of_node_put(mem_node);
 	if (mem_node) {
+		of_node_put(mem_node);
 		rc = of_reserved_mem_device_init(&pdev->dev);
 		if (rc) {
 			dev_err(&pdev->dev, "memshare: Failed to initialize memory region rc: %d\n",
 				rc);
-			return rc;
+			goto err_release;
 		}
+		drv->reserved_mem = true;
 		dev_info(&pdev->dev, "memshare: Memory allocation from shared DMA pool\n");
 	} else {
 		dev_info(&pdev->dev, "memshare: Continuing with allocation from CMA\n");
@@ -945,26 +1082,42 @@ static int memshare_child_probe(struct platform_device *pdev)
 	/*
 	 * Memshare allocation for guaranteed clients
 	 */
-	if (memblock[num_clients].guarantee && size > 0) {
-		if (memblock[num_clients].guard_band)
-			size += MEMSHARE_GUARD_BYTES;
+	if (memblock[index].guarantee && size > 0) {
+		uint32_t alloc_size = size;
+
+		if (memblock[index].guard_band)
+			alloc_size += MEMSHARE_GUARD_BYTES;
 		rc = memshare_alloc(drv->dev,
-				size,
-				&memblock[num_clients]);
+				alloc_size,
+				&memblock[index]);
 		if (rc) {
 			dev_err(memsh_drv->dev,
 				"memshare: Unable to allocate memory for guaranteed clients, rc: %d\n",
 				rc);
-			mem_node = of_parse_phandle(pdev->dev.of_node,
-						"memory-region", 0);
-			of_node_put(mem_node);
-			if (mem_node)
-				of_reserved_mem_device_release(&pdev->dev);
-			return rc;
+			goto err_release;
 		}
-		memblock[num_clients].size = size;
-		memblock[num_clients].allotted = 1;
-		shared_hyp_mapping(num_clients);
+		memblock[index].size = size;
+		memblock[index].allotted = 1;
+		rc = shared_hyp_mapping(index);
+		if (rc) {
+			dev_err(memsh_drv->dev,
+				"memshare: Unable to map guaranteed client memory, rc: %d\n",
+				rc);
+			goto err_release;
+		}
+		if (is_shared_mapping(&memblock[index])) {
+			drv->mem_entry = qcom_glink_mem_entry_init(drv->dev,
+					memblock[index].virtual_addr,
+					memblock[index].phy_addr,
+					memblock[index].size,
+					memblock[index].phy_addr);
+			if (!drv->mem_entry) {
+				dev_err(memsh_drv->dev,
+					"memshare: Unable to register guaranteed shared client memory\n");
+				rc = -ENOMEM;
+				goto err_release;
+			}
+		}
 	}
 
 	drv->client_attr_grp = memshare_attribute_group;
@@ -982,36 +1135,102 @@ static int memshare_child_probe(struct platform_device *pdev)
 			if (!drv->client_kobject) {
 				dev_err(memsh_drv->dev,
 						"memshare: failed to create kobject\n");
-				return -ENOMEM;
+				rc = -ENOMEM;
+				goto err_release;
 			}
 
 			rc = sysfs_create_group(drv->client_kobject, &memshare_attribute_group);
 			if (rc) {
 				dev_err(memsh_drv->dev,
 					"memshare: failed to created attribute, rc: %d\n", rc);
-				kobject_put(drv->client_kobject);
-				return -ENOMEM;
+				memshare_child_cleanup_sysfs(drv);
+				rc = -ENOMEM;
+				goto err_release;
 			}
 
 			if (!of_property_read_u32(pdev->dev.of_node,
 					"qcom,dynamic-size-max", &dynamic_size_max))
-				memblock[num_clients].dynamic_size_max = dynamic_size_max;
+				memblock[index].dynamic_size_max = dynamic_size_max;
 		}
 
-		if (memblock[num_clients].ssr_ramdump) {
-			memblock[num_clients].subdev = root_device_register(devm_kasprintf(
+		if (memblock[index].ssr_ramdump) {
+			subdev = root_device_register(devm_kasprintf(
 			    memsh_drv->dev, GFP_KERNEL, "memshare_client-%s", drv->client_name));
 
-			if (IS_ERR(memblock[num_clients].subdev))
+			if (IS_ERR(subdev)) {
 				dev_err(memsh_drv->dev, "msm_memshare: Failed to register dump device for: %d\n",
-					memblock[num_clients].client_id);
+					memblock[index].client_id);
+				memblock[index].subdev = NULL;
+			} else {
+				memblock[index].subdev = subdev;
+			}
 		}
 	}
 
-	memsh_child[num_clients] = drv;
-	num_clients++;
+	memsh_child[index] = drv;
+	num_clients = index + 1;
 
 	return 0;
+
+err_release:
+	/*
+	 * If memory was already allocated, publish the child before releasing
+	 * it so memshare_release_allocation() can validate the cleanup
+	 * reference.  If the hypervisor unmap fails, retain the allocated
+	 * block, the child, the device reference and the reserved-memory
+	 * binding so the cleanup can be retried instead of discarding them.
+	 */
+	mutex_lock(&memsh_drv->mem_share);
+	if (memblock[index].allotted) {
+		memsh_child[index] = drv;
+		num_clients = index + 1;
+		rc = memshare_release_allocation(index);
+		if (rc) {
+			dev_err(memsh_drv->dev,
+				"memshare: failed to release client memory during probe error, rc: %d; retaining cleanup state\n",
+				rc);
+			mutex_unlock(&memsh_drv->mem_share);
+			return rc;
+		}
+	}
+	memshare_child_destroy(drv, index);
+	num_clients = index;
+	mutex_unlock(&memsh_drv->mem_share);
+	return rc;
+}
+
+static void memshare_destroy_released_children(void)
+{
+	int i;
+
+	/*
+	 * Children whose probe failed before binding are unregistered by
+	 * of_platform_depopulate() without a .remove callback.  Destroy any
+	 * such child that no longer owns an active allocation.
+	 */
+	for (i = 0; i < MAX_CLIENTS; i++) {
+		struct memshare_child *child = memsh_child[i];
+
+		if (!child || memblock[i].allotted)
+			continue;
+		if (child->mem_entry) {
+			qcom_glink_mem_entry_free(child->mem_entry);
+			child->mem_entry = NULL;
+		}
+		memshare_child_destroy(child, i);
+	}
+}
+
+static bool memshare_has_active_state(void)
+{
+	int i;
+
+	for (i = 0; i < MAX_CLIENTS; i++) {
+		if (memblock[i].allotted || memsh_child[i])
+			return true;
+	}
+
+	return false;
 }
 
 static int memshare_probe(struct platform_device *pdev)
@@ -1024,21 +1243,25 @@ static int memshare_probe(struct platform_device *pdev)
 					"qcom,memshare-peripheral"))
 		return memshare_child_probe(pdev);
 
-	drv = devm_kzalloc(&pdev->dev, sizeof(struct memshare_driver),
-							GFP_KERNEL);
+	/*
+	 * Keep explicit lifetime for the parent state as well: if child
+	 * teardown cannot complete, the global memsh_drv and memblock[] state
+	 * must stay valid for a later cleanup attempt.
+	 */
+	drv = kzalloc(sizeof(struct memshare_driver), GFP_KERNEL);
 	if (!drv)
 		return -ENOMEM;
+	if (!get_device(&pdev->dev)) {
+		kfree(drv);
+		return -ENODEV;
+	}
 
 	drv->dev = &pdev->dev;
 	memsh_drv = drv;
 	platform_set_drvdata(pdev, memsh_drv);
 
-	/* Memory allocation has been done successfully */
-	mutex_init(&drv->mem_free);
 	mutex_init(&drv->mem_share);
-
 	INIT_WORK(&drv->memshare_init_work, memshare_init_worker);
-	schedule_work(&drv->memshare_init_work);
 
 	initialize_client();
 	num_clients = 0;
@@ -1049,31 +1272,109 @@ static int memshare_probe(struct platform_device *pdev)
 	if (rc) {
 		dev_err(memsh_drv->dev,
 			"memshare: error populating the devices\n");
+		of_platform_depopulate(&pdev->dev);
+		mutex_lock(&memsh_drv->mem_share);
+		memshare_destroy_released_children();
+		if (memshare_has_active_state()) {
+			dev_err(memsh_drv->dev,
+				"memshare: populate error rollback incomplete; retaining cleanup state\n");
+			mutex_unlock(&memsh_drv->mem_share);
+			return rc;
+		}
+		initialize_client();
+		num_clients = 0;
+		mutex_unlock(&memsh_drv->mem_share);
+		platform_set_drvdata(pdev, NULL);
+		memsh_drv = NULL;
+		kfree(drv);
+		put_device(&pdev->dev);
 		return rc;
 	}
 
-	qcom_register_ssr_notifier("mpss", &nb);
+	memshare_ssr_cookie = qcom_register_ssr_notifier("mpss", &nb);
+	if (IS_ERR(memshare_ssr_cookie)) {
+		dev_err(memsh_drv->dev,
+			"memshare: failed to register mpss SSR notifier, rc: %ld\n",
+			PTR_ERR(memshare_ssr_cookie));
+		memshare_ssr_cookie = NULL;
+	}
+
+	schedule_work(&drv->memshare_init_work);
 	dev_dbg(memsh_drv->dev, "memshare: Memshare inited\n");
 
 	return 0;
 }
 
-static void memshare_remove(struct platform_device *pdev)
+static void memshare_child_remove(struct platform_device *pdev)
 {
-	int i;
-	struct memshare_child *child_node;
+	struct memshare_child *child = dev_get_drvdata(&pdev->dev);
+	int index;
+	int ret;
 
-	if (!memsh_drv)
-		return ;
+	if (!memsh_drv || !child)
+		return;
 
-	for (i = 0; i < num_clients; i++) {
-		child_node = memsh_child[i];
-		if (child_node->client_kobject) {
-			sysfs_remove_group(child_node->client_kobject,
-					&child_node->client_attr_grp);
-			kobject_put(child_node->client_kobject);
+	index = child->index;
+	mutex_lock(&memsh_drv->mem_share);
+	if (index < 0 || index >= MAX_CLIENTS ||
+	    index >= num_clients || memsh_child[index] != child) {
+		dev_warn(memsh_drv->dev,
+			 "memshare: remove of unregistered client: %d\n",
+			 child->client_id);
+		goto out;
+	}
+
+	if (memblock[index].allotted) {
+		ret = memshare_release_allocation(index);
+		if (ret) {
+			dev_err(memsh_drv->dev,
+				"memshare: failed to release client: %d during remove, rc: %d; retaining cleanup state\n",
+				child->client_id, ret);
+			goto out;
 		}
 	}
+
+	/*
+	 * memshare_release_allocation() has drained and cleared the GLINK
+	 * entry on success.  This is only a defensive fallback for an entry
+	 * left behind without an active allocation.
+	 */
+	if (child->mem_entry) {
+		qcom_glink_mem_entry_free(child->mem_entry);
+		child->mem_entry = NULL;
+	}
+
+	memshare_child_destroy(child, index);
+out:
+	mutex_unlock(&memsh_drv->mem_share);
+}
+
+static void memshare_remove(struct platform_device *pdev)
+{
+	struct memshare_driver *drv;
+	int i, ret;
+
+	if (!memsh_drv)
+		return;
+
+	if (of_device_is_compatible(pdev->dev.of_node,
+					"qcom,memshare-peripheral")) {
+		memshare_child_remove(pdev);
+		return;
+	}
+
+	/*
+	 * Stop all external entry points first.  SSR unregister synchronizes
+	 * with running notifier callbacks, cancel_work_sync() drains the init
+	 * worker, and qmi_handle_release() cancels/flushes QMI handlers before
+	 * the service handle is freed.
+	 */
+	if (memshare_ssr_cookie) {
+		qcom_unregister_ssr_notifier(memshare_ssr_cookie, &nb);
+		memshare_ssr_cookie = NULL;
+	}
+
+	cancel_work_sync(&memsh_drv->memshare_init_work);
 
 	if (mem_share_svc_handle) {
 		qmi_handle_release(mem_share_svc_handle);
@@ -1081,12 +1382,37 @@ static void memshare_remove(struct platform_device *pdev)
 		mem_share_svc_handle = NULL;
 	}
 
-	for (int i = 0; i < MAX_CLIENTS; i++) {
-		if (!memblock[i].subdev)
+	mutex_lock(&memsh_drv->mem_share);
+	for (i = 0; i < MAX_CLIENTS; i++) {
+		if (!memblock[i].allotted)
 			continue;
-
-		root_device_unregister(memblock[i].subdev);
+		ret = memshare_release_allocation(i);
+		if (ret)
+			dev_err(memsh_drv->dev,
+				"memshare: failed to release client index: %d during remove, rc: %d\n",
+				i, ret);
 	}
+	mutex_unlock(&memsh_drv->mem_share);
+
+	of_platform_depopulate(&pdev->dev);
+
+	mutex_lock(&memsh_drv->mem_share);
+	memshare_destroy_released_children();
+	if (memshare_has_active_state()) {
+		dev_err(memsh_drv->dev,
+			"memshare: remove incomplete (cleanup failed); retaining cleanup state\n");
+		mutex_unlock(&memsh_drv->mem_share);
+		return;
+	}
+	initialize_client();
+	num_clients = 0;
+	mutex_unlock(&memsh_drv->mem_share);
+
+	drv = memsh_drv;
+	platform_set_drvdata(pdev, NULL);
+	memsh_drv = NULL;
+	kfree(drv);
+	put_device(&pdev->dev);
 }
 
 static const struct of_device_id memshare_match_table[] = {

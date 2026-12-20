@@ -15,12 +15,14 @@ struct qcom_glink_mem_entry;
 #if IS_ENABLED(CONFIG_RPMSG_QCOM_GLINK)
 void qcom_glink_ssr_notify(const char *ssr_name);
 struct qcom_glink_mem_entry *
-qcom_glink_mem_entry_init(struct device *dev, void *va, dma_addr_t dma, size_t len, u32 da);
+qcom_glink_mem_entry_init(struct device *dev, void *va, dma_addr_t dma,
+			  size_t len, dma_addr_t da);
 void qcom_glink_mem_entry_free(struct qcom_glink_mem_entry *mem);
 #else
 static inline void qcom_glink_ssr_notify(const char *ssr_name) {}
 static inline struct qcom_glink_mem_entry *
-qcom_glink_mem_entry_init(struct device *dev, void *va, dma_addr_t dma, size_t len, u32 da)
+qcom_glink_mem_entry_init(struct device *dev, void *va, dma_addr_t dma,
+			  size_t len, dma_addr_t da)
 {
 	return NULL;
 }

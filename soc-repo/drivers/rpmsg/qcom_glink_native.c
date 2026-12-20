@@ -100,6 +100,7 @@ struct glink_defer_cmd {
  * RX intent
  *
  * @data: pointer to the data (NULL if @data is yet to be allocated, or zero-copy)
+ * @mem: registered memshare entry backing zero-copy @data, if any
  * @id: remote or local intent ID
  * @size: size of the original intent (do not modify)
  * @reuse: To mark if the intent can be reused after first use
@@ -110,6 +111,7 @@ struct glink_defer_cmd {
  */
 struct glink_core_rx_intent {
 	void *data;
+	struct qcom_glink_mem_entry *mem;
 	u32 id;
 	size_t size;
 	bool reuse;
@@ -328,6 +330,14 @@ static struct glink_channel *qcom_glink_alloc_channel(struct qcom_glink *glink,
 	return channel;
 }
 
+static void qcom_glink_put_intent_mem(struct glink_core_rx_intent *intent)
+{
+	if (intent->mem) {
+		qcom_glink_mem_entry_put(intent->mem);
+		intent->mem = NULL;
+	}
+}
+
 static void qcom_glink_channel_release(struct kref *ref)
 {
 	struct glink_channel *channel = container_of(ref, struct glink_channel,
@@ -344,6 +354,7 @@ static void qcom_glink_channel_release(struct kref *ref)
 		spin_lock(&channel->intent_lock);
 		idr_remove(&channel->liids, intent->id);
 		spin_unlock(&channel->intent_lock);
+		qcom_glink_put_intent_mem(intent);
 		if (!intent->size)
 			intent->data = NULL;
 		kfree(intent->data);
@@ -354,6 +365,7 @@ static void qcom_glink_channel_release(struct kref *ref)
 	spin_lock_irqsave(&channel->intent_lock, flags);
 	list_for_each_entry_safe(intent, tmp, &channel->defer_intents, node) {
 		idr_remove(&channel->liids, intent->id);
+		qcom_glink_put_intent_mem(intent);
 		if (!intent->size)
 			intent->data = NULL;
 		kfree(intent->data);
@@ -361,6 +373,7 @@ static void qcom_glink_channel_release(struct kref *ref)
 	}
 
 	idr_for_each_entry(&channel->liids, tmp, iid) {
+		qcom_glink_put_intent_mem(tmp);
 		if (!tmp->size)
 			tmp->data = NULL;
 		kfree(tmp->data);
@@ -666,6 +679,19 @@ static void qcom_glink_send_close_ack(struct qcom_glink *glink,
 	qcom_glink_tx(glink, &req, sizeof(req), NULL, 0, true);
 }
 
+static void qcom_glink_release_rx_done_intent(struct glink_core_rx_intent *intent)
+{
+	/* Zero-copy data is owned by memshare, not kmalloc. */
+	if (!intent->size) {
+		qcom_glink_put_intent_mem(intent);
+		intent->data = NULL;
+	}
+	if (!intent->reuse) {
+		kfree(intent->data);
+		kfree(intent);
+	}
+}
+
 static int qcom_glink_send_rx_done(struct qcom_glink *glink,
 				struct glink_channel *channel,
 				struct glink_core_rx_intent *intent,
@@ -688,18 +714,19 @@ static int qcom_glink_send_rx_done(struct qcom_glink *glink,
 	intent->offset = 0;
 
 	ret = qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, wait);
-	if (ret)
+	if (ret) {
+		/*
+		 * The non-blocking caller retries from the RX thread, so it
+		 * still owns the intent. A blocking failure means the
+		 * transport was aborted; release the intent and any pinned
+		 * zero-copy mapping instead of leaking them.
+		 */
+		if (wait)
+			qcom_glink_release_rx_done_intent(intent);
 		return ret;
-
-	/* clear data if zero copy intent */
-	if (!intent->size)
-		intent->data = NULL;
-
-	if (!reuse) {
-		kfree(intent->data);
-		kfree(intent);
 	}
 
+	qcom_glink_release_rx_done_intent(intent);
 	CH_INFO(channel, "reuse:%d liid:%d", reuse, iid);
 	return 0;
 }
@@ -714,6 +741,7 @@ static int __qcom_glink_rx_done(struct qcom_glink *glink,
 
 	/* We don't send RX_DONE to intentless systems */
 	if (glink->intentless) {
+		qcom_glink_put_intent_mem(intent);
 		kfree(intent->data);
 		kfree(intent);
 		return 0;
@@ -1054,6 +1082,12 @@ static void qcom_glink_handle_intent_req(struct qcom_glink *glink,
 		return;
 	}
 
+	if (!size && !(glink->features & GLINK_FEATURE_ZERO_COPY)) {
+		qcom_glink_send_intent_req_ack(glink, channel, false);
+		qcom_glink_channel_ref_put(channel);
+		return;
+	}
+
 	spin_lock_irqsave(&channel->intent_lock, flags);
 	idr_for_each_entry(&channel->liids, tmp, iid) {
 		if (size && tmp->size >= size && tmp->reuse) {
@@ -1381,12 +1415,19 @@ static int qcom_glink_rx_data_zero_copy(struct qcom_glink *glink, size_t avail)
 	int ret = 0;
 	void *data;
 	u64 da;
+	struct qcom_glink_mem_entry *entry = NULL;
 
 	if (avail < sizeof(hdr)) {
 		dev_dbg(glink->dev, "Not enough data in fifo\n");
 		return -EAGAIN;
 	}
 	qcom_glink_rx_peek(glink, &hdr, 0, sizeof(hdr));
+
+	if (!(glink->features & GLINK_FEATURE_ZERO_COPY)) {
+		dev_err_ratelimited(glink->dev,
+			"unsupported zero-copy rx cmd without negotiation\n");
+		goto advance_rx;
+	}
 
 	if (glink->intentless) {
 		dev_dbg(glink->dev, "Zero copy cannot be intentless\n");
@@ -1409,21 +1450,23 @@ static int qcom_glink_rx_data_zero_copy(struct qcom_glink *glink, size_t avail)
 		ret = -ENOENT;
 		goto advance_rx;
 	}
-	if (intent->size) {
-		CH_ERR(channel, "zero copy req bad intent liid:%d size:%zu\n", liid, intent->size);
+	if (intent->size || intent->mem || intent->offset) {
+		CH_ERR(channel, "zero copy req bad intent liid:%d size:%zu offset:%u\n",
+		       liid, intent->size, intent->offset);
 		goto advance_rx;
 	}
 
 	/* Only process the first vector in the array */
 	da = le64_to_cpu(hdr.addr);
 	len = le32_to_cpu(hdr.size);
-	data = qcom_glink_prepare_da_for_cpu(da, len);
+	data = qcom_glink_prepare_da_for_cpu(da, len, &entry);
 	if (!data) {
 		CH_ERR(channel, "failed to get va da:0x%llx len:%d\n", da, len);
 		goto advance_rx;
 	}
 	CH_INFO(channel, "da:0x%llx va:%pK len:%d\n", da, data, len);
 
+	intent->mem = entry;
 	intent->data = data;
 	intent->offset = len;
 
