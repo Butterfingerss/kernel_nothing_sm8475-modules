@@ -208,8 +208,14 @@ static int dummy_probe(struct platform_device *pdev)
 	struct dummy_drvdata *drvdata;
 	struct coresight_desc desc = { 0 };
 	int trace_id;
+	bool is_source = of_device_is_compatible(node, "arm,coresight-dummy-source") ||
+			 (of_device_is_compatible(node, "qcom,coresight-dummy") &&
+			  of_property_read_bool(node, "qcom,dummy-source"));
+	bool is_sink = of_device_is_compatible(node, "arm,coresight-dummy-sink") ||
+		       (of_device_is_compatible(node, "qcom,coresight-dummy") &&
+			of_property_read_bool(node, "qcom,dummy-sink"));
 
-	if (of_device_is_compatible(node, "arm,coresight-dummy-source")) {
+	if (is_source) {
 
 		desc.name = coresight_alloc_device_name(&source_devs, dev);
 		if (!desc.name)
@@ -220,7 +226,7 @@ static int dummy_probe(struct platform_device *pdev)
 					CORESIGHT_DEV_SUBTYPE_SOURCE_OTHERS;
 		desc.ops = &dummy_source_cs_ops;
 		desc.groups = dummy_source_attr_grps;
-	} else if (of_device_is_compatible(node, "arm,coresight-dummy-sink")) {
+	} else if (is_sink) {
 		desc.name = coresight_alloc_device_name(&sink_devs, dev);
 		if (!desc.name)
 			return -ENOMEM;
@@ -253,7 +259,7 @@ static int dummy_probe(struct platform_device *pdev)
 
 	pm_runtime_enable(dev);
 
-	if (of_device_is_compatible(node, "arm,coresight-dummy-source")) {
+	if (is_source) {
 		if (!of_property_read_u32(pdev->dev.of_node, "atid", &trace_id)) {
 			drvdata->static_atid = true;
 			drvdata->traceid = (u8)trace_id;
@@ -278,6 +284,7 @@ static void dummy_remove(struct platform_device *pdev)
 static const struct of_device_id dummy_match[] = {
 	{.compatible = "arm,coresight-dummy-source"},
 	{.compatible = "arm,coresight-dummy-sink"},
+	{.compatible = "qcom,coresight-dummy"},
 	{},
 };
 

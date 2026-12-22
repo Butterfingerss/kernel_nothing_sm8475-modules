@@ -1082,12 +1082,6 @@ static void qcom_glink_handle_intent_req(struct qcom_glink *glink,
 		return;
 	}
 
-	if (!size && !(glink->features & GLINK_FEATURE_ZERO_COPY)) {
-		qcom_glink_send_intent_req_ack(glink, channel, false);
-		qcom_glink_channel_ref_put(channel);
-		return;
-	}
-
 	spin_lock_irqsave(&channel->intent_lock, flags);
 	idr_for_each_entry(&channel->liids, tmp, iid) {
 		if (size && tmp->size >= size && tmp->reuse) {
@@ -1722,7 +1716,8 @@ void qcom_glink_native_rx(struct qcom_glink *glink)
 			ret = qcom_glink_rx_open_ack(glink, param1);
 			break;
 		case GLINK_CMD_OPEN:
-			ret = qcom_glink_rx_defer(glink, param2);
+			/* upper 16 bits of param2 are the "prio" field */
+			ret = qcom_glink_rx_defer(glink, param2 & 0xffff);
 			break;
 		case GLINK_CMD_TX_DATA:
 		case GLINK_CMD_TX_DATA_CONT:
@@ -1793,6 +1788,8 @@ static struct glink_channel *qcom_glink_create_local(struct qcom_glink *glink,
 	if (!ret)
 		goto err_timeout;
 
+	qcom_glink_send_open_ack(glink, channel);
+
 	return channel;
 
 err_timeout:
@@ -1826,6 +1823,8 @@ static int qcom_glink_create_remote(struct qcom_glink *glink,
 		ret = -ETIMEDOUT;
 		goto close_timeout;
 	}
+
+	qcom_glink_send_open_ack(glink, channel);
 
 	ret = qcom_glink_send_open_req(glink, channel);
 	if (ret)
@@ -2277,7 +2276,7 @@ static int qcom_glink_rx_open(struct qcom_glink *glink, unsigned int rcid,
 	unsigned long flags;
 
 	spin_lock_irqsave(&glink->idr_lock, flags);
-	idr_for_each_entry(&glink->rcids, channel, cid) {
+	idr_for_each_entry(&glink->lcids, channel, cid) {
 		if (!strcmp(channel->name, name))
 			break;
 	}
@@ -2303,12 +2302,6 @@ static int qcom_glink_rx_open(struct qcom_glink *glink, unsigned int rcid,
 	spin_unlock_irqrestore(&glink->idr_lock, flags);
 
 	complete_all(&channel->open_req);
-
-	/*
-	 * Acknowledge the open request to establish the channel
-	 * before initializing the rpmsg device.
-	 */
-	qcom_glink_send_open_ack(glink, channel);
 
 	if (create_device) {
 		rpdev = kzalloc(sizeof(*rpdev), GFP_KERNEL);
