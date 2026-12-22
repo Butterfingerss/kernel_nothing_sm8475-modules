@@ -1028,9 +1028,6 @@ drivers/soc/qcom/qcom_lpm_monitor-y := build/kbuild-objs/qcom_lpm_monitor__main.
 CFLAGS_build/kbuild-objs/qcom_lpm_monitor__main.o += -I$(src)/drivers/soc/qcom -I$(src)/kernel/trace -I$(src)/drivers/dma-buf/heaps -I$(src)/drivers/soc/qcom/mem_buf -I$(src)/include/linux -I$(src)/drivers/firmware/qcom -I$(src)/drivers/virt/gunyah -I$(src)/arch/arm64/gunyah
 CFLAGS_drivers/soc/qcom/qcom_lpm_monitor_service_v01.o += -I$(src)/drivers/soc/qcom -I$(src)/kernel/trace -I$(src)/drivers/dma-buf/heaps -I$(src)/drivers/soc/qcom/mem_buf -I$(src)/include/linux -I$(src)/drivers/firmware/qcom -I$(src)/drivers/virt/gunyah -I$(src)/arch/arm64/gunyah
 
-# waipio_perf/drivers/soc/qcom/qcom_pd_mapper
-obj-m += drivers/soc/qcom/qcom_pd_mapper.o
-CFLAGS_drivers/soc/qcom/qcom_pd_mapper.o += -I$(src)/drivers/soc/qcom -I$(src)/kernel/trace -I$(src)/drivers/dma-buf/heaps -I$(src)/drivers/soc/qcom/mem_buf -I$(src)/include/linux -I$(src)/drivers/firmware/qcom -I$(src)/drivers/virt/gunyah -I$(src)/arch/arm64/gunyah
 
 # waipio_perf/drivers/soc/qcom/qcom_pdr_msg
 obj-m += drivers/soc/qcom/qcom_pdr_msg.o

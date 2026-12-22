@@ -84,21 +84,8 @@ static int check_client(int client_id, int proc, int request)
 	}
 	if ((found == DHMS_MEM_CLIENT_INVALID) && !request) {
 		dev_dbg(memsh_drv->dev,
-			"memshare: No registered client for the client_id: %d, adding a new client\n",
-			client_id);
-		/* Add a new client */
-		if (num_clients >= MAX_CLIENTS)
-			return found;
-		for (i = 0; i < MAX_CLIENTS; i++) {
-			if (memblock[i].client_id == DHMS_MEM_CLIENT_INVALID) {
-				memblock[i].client_id = client_id;
-				memblock[i].allotted = 0;
-				memblock[i].guarantee = 0;
-				memblock[i].peripheral = proc;
-				found = i;
-				break;
-			}
-		}
+			"memshare: No registered client for client_id: %d, proc: %d\n",
+			client_id, proc);
 	}
 
 	return found;
@@ -481,10 +468,10 @@ static void handle_alloc_generic_req(struct qmi_handle *handle,
 		}
 
 		if (!req_bytes) {
-			dev_err(memsh_drv->dev,
-				"memshare_alloc: zero-sized allocation for client: %d\n",
+			/* Zero-sized DTS clients (e.g. GPS/client-id 0, 2) succeed with 0 bytes like 5.10. */
+			dev_dbg(memsh_drv->dev,
+				"memshare_alloc: zero-sized client: %d, returning empty allocation\n",
 				alloc_req->client_id);
-			resp = 1;
 		} else {
 			size = req_bytes;
 			if (memblock[index].guard_band)
@@ -504,13 +491,6 @@ static void handle_alloc_generic_req(struct qmi_handle *handle,
 				memblock[index].peripheral = alloc_req->proc_id;
 			}
 		}
-	}
-
-	if (!resp && !memblock[index].allotted) {
-		dev_err(memsh_drv->dev,
-			"memshare_alloc: no allocation available for client: %d\n",
-			alloc_req->client_id);
-		resp = 1;
 	}
 
 	if (!resp && memblock[index].allotted) {
@@ -623,19 +603,19 @@ static void handle_free_generic_req(struct qmi_handle *handle,
 
 	if (memblock[index].guarantee || memblock[index].client_request ||
 	    !memblock[index].allotted) {
-		dev_err(memsh_drv->dev,
-			"memshare_free: cannot free memory for client: %d (guarantee: %u, client_request: %u, allotted: %u)\n",
+		/* Match 5.10 semantics: keep boot-time/on-request/unallotted regions and ack success. */
+		dev_dbg(memsh_drv->dev,
+			"memshare_free: retaining memory for client: %d (guarantee: %u, client_request: %u, allotted: %u)\n",
 			free_req->client_id, memblock[index].guarantee,
 			memblock[index].client_request, memblock[index].allotted);
-		goto out;
-	}
-
-	rc = memshare_release_allocation(index);
-	if (rc) {
-		dev_err(memsh_drv->dev,
-			"memshare_free: failed to release memory for client: %d, rc: %d\n",
-			free_req->client_id, rc);
-		goto out;
+	} else {
+		rc = memshare_release_allocation(index);
+		if (rc) {
+			dev_err(memsh_drv->dev,
+				"memshare_free: failed to release memory for client: %d, rc: %d\n",
+				free_req->client_id, rc);
+			goto out;
+		}
 	}
 
 	free_resp.resp.result = QMI_RESULT_SUCCESS_V01;
