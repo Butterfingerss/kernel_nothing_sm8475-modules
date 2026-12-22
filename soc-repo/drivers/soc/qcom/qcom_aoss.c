@@ -244,6 +244,7 @@ static bool qmp_message_empty(struct qmp *qmp)
 int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 {
 	char buf[QMP_MSG_LEN];
+	size_t tx_len;
 	long time_left;
 	va_list args;
 	int len;
@@ -260,7 +261,11 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 	len = vsnprintf(buf, sizeof(buf), fmt, args);
 	va_end(args);
 
-	if (WARN_ON(len >= sizeof(buf)))
+	if (WARN_ON(len < 0 || len >= sizeof(buf)))
+		return -EINVAL;
+
+	tx_len = ALIGN(len + 1, sizeof(u32));
+	if (WARN_ON(tx_len + sizeof(u32) > qmp->size))
 		return -EINVAL;
 
 	mutex_lock(&qmp->tx_lock);
@@ -269,13 +274,13 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 
 	/* The message RAM only implements 32-bit accesses */
 	__iowrite32_copy(qmp->msgram + qmp->offset + sizeof(u32),
-			 buf, sizeof(buf) / sizeof(u32));
-	writel(sizeof(buf), qmp->msgram + qmp->offset);
+			 buf, tx_len / sizeof(u32));
+	writel(tx_len, qmp->msgram + qmp->offset);
 
 	/* Read back length to confirm data written in message RAM */
 	readl(qmp->msgram + qmp->offset);
 	qmp_kick(qmp);
-	AOSS_INFO("msg: %.*s\n", min_t(int, len, QMP_MSG_LEN), (char *)fmt);
+	AOSS_INFO("msg: %.*s\n", min_t(int, len, QMP_MSG_LEN), buf);
 
 	time_left = wait_event_interruptible_timeout(qmp->event,
 						     qmp_message_empty(qmp), HZ);
@@ -285,14 +290,14 @@ int __printf(2, 3) qmp_send(struct qmp *qmp, const char *fmt, ...)
 
 		/* Clear message from buffer */
 		AOSS_INFO("timed out clearing msg: %.*s\n", min_t(int, len, QMP_MSG_LEN),
-			  (char *)fmt);
+			  buf);
 		writel(0, qmp->msgram + qmp->offset);
 	} else if (time_left < 0) {
 		dev_err(qmp->dev, "wait error %ld\n", time_left);
 		ret = time_left;
 	} else {
 		ret = 0;
-		AOSS_INFO("ack: %.*s\n", min_t(int, len, QMP_MSG_LEN), (char *)fmt);
+		AOSS_INFO("ack: %.*s\n", min_t(int, len, QMP_MSG_LEN), buf);
 	}
 
 	trace_aoss_send_done(buf, ret);
@@ -381,7 +386,7 @@ static int qmp_cdev_set_cur_state(struct thermal_cooling_device *cdev,
 	/* Normalize state */
 	cdev_state = !!state;
 
-	if (qmp_cdev->state == state)
+	if (qmp_cdev->state == cdev_state)
 		return 0;
 
 	ret = qmp_send(qmp_cdev->qmp, "{class: volt_flr, event:zero_temp, res:%s, value:%s}",
