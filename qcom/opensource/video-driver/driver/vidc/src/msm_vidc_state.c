@@ -860,17 +860,11 @@ static int msm_vidc_input_streaming_state(struct msm_vidc_inst *inst,
 		struct vb2_queue *q = (struct vb2_queue *)data;
 
 		/* ignore */
-		if (q->type == OUTPUT_MPLANE || q->type == OUTPUT_META_PLANE) {
+		if (q->type == OUTPUT_MPLANE || q->type == OUTPUT_META_PLANE ||
+		    q->type == INPUT_META_PLANE) {
 			i_vpr_h(inst, "%s: streamoff of (%s) ignored in state (%s)\n",
 				__func__, v4l2_type_name(q->type), state_name(inst->state));
 			return 0;
-		}
-
-		/* disallow */
-		if (q->type == INPUT_META_PLANE) {
-			i_vpr_e(inst, "%s: streamoff of (%s) not allowed in state (%s)\n",
-				__func__, v4l2_type_name(q->type), state_name(inst->state));
-			return -EINVAL;
 		}
 
 		/* sanitize type field */
@@ -1058,17 +1052,11 @@ static int msm_vidc_output_streaming_state(struct msm_vidc_inst *inst,
 		struct vb2_queue *q = (struct vb2_queue *)data;
 
 		/* ignore */
-		if (q->type == INPUT_MPLANE || q->type == INPUT_META_PLANE) {
+		if (q->type == INPUT_MPLANE || q->type == INPUT_META_PLANE ||
+		    q->type == OUTPUT_META_PLANE) {
 			i_vpr_h(inst, "%s: streamoff of (%s) ignored in state (%s)\n",
 				__func__, v4l2_type_name(q->type), state_name(inst->state));
 			return 0;
-		}
-
-		/* disallow */
-		if (q->type == OUTPUT_META_PLANE) {
-			i_vpr_e(inst, "%s: streamoff of (%s) not allowed in state (%s)\n",
-				__func__, v4l2_type_name(q->type), state_name(inst->state));
-			return -EINVAL;
 		}
 
 		/* sanitize type field */
@@ -1174,11 +1162,11 @@ static int msm_vidc_streaming_state(struct msm_vidc_inst *inst,
 	{
 		struct vb2_queue *q = (struct vb2_queue *)data;
 
-		/* disallow */
+		/* ignore */
 		if (q->type == INPUT_META_PLANE || q->type == OUTPUT_META_PLANE) {
-			i_vpr_e(inst, "%s: streamoff of (%s) not allowed in state (%s)\n",
+			i_vpr_h(inst, "%s: streamoff of (%s) ignored in state (%s)\n",
 				__func__, v4l2_type_name(q->type), state_name(inst->state));
-			return -EINVAL;
+			return 0;
 		}
 
 		/* sanitize type field */
